@@ -1,4 +1,5 @@
 import { ContentDetailItem } from '../models/FeedModel';
+import { safeImageUrl } from './image';
 
 export function toList(raw: any): any[] {
   if (Array.isArray(raw)) { return raw; }
@@ -17,12 +18,13 @@ export function resolveString(v: any): string {
   return String(v ?? '').trim();
 }
 
-export function parseBlock(raw: any): ContentDetailItem | null {
+export function parseBlock(raw: any, index: number = 0): ContentDetailItem | null {
   if (!raw || typeof raw !== 'object') { return null; }
   const type = resolveString(raw.type) as ContentDetailItem['type'];
   if (!(['button', 'text', 'image', 'video'] as const).includes(type)) { return null; }
   return {
-    id: raw.id ?? String(Math.random()),
+    // Stable across reloads (list keys must not change between renders/fetches).
+    id: raw.id != null ? String(raw.id) : `block-${type}-${index}`,
     lookup_key: resolveString(raw.lookup_key) || null,
     type,
     text: resolveString(raw.text) || null,
@@ -31,7 +33,7 @@ export function parseBlock(raw: any): ContentDetailItem | null {
     button_url: resolveString(raw.button_url) || null,
     banner_video: resolveString(raw.banner_video) || null,
     banner_image: raw.banner_image ?? null,
-    banner_image_url: resolveString(raw.banner_image_url) || null,
+    banner_image_url: safeImageUrl(resolveString(raw.banner_image_url)) || null,
   };
 }
 

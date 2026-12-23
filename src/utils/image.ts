@@ -1,4 +1,15 @@
+/** Returns the URL only if it is an absolute http(s) URL; anything else becomes ''. */
+export function safeImageUrl(url: unknown): string {
+  if (typeof url !== 'string') { return ''; }
+  const trimmed = url.trim();
+  return /^https?:\/\/[^\s/$.?#][^\s]*$/i.test(trimmed) ? trimmed : '';
+}
+
 export function resolveImageUri(raw: any): string {
+  return safeImageUrl(resolveRawImageUri(raw));
+}
+
+function resolveRawImageUri(raw: any): string {
   if (!raw) return '';
   
   if (typeof raw === 'string') return raw;

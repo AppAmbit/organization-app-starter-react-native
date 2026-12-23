@@ -1,6 +1,9 @@
 import { NativeModules, Platform } from 'react-native';
 import type { AppGroupNotificationEntry } from './NotificationDB';
 
+// The NSE appends to this queue from another process; the native side removes
+// only the entries it returned, so a push arriving mid-drain is kept for next time.
+
 const { AppGroupNotifications } = NativeModules as {
   AppGroupNotifications?: { getAndClear(): Promise<string> };
 };

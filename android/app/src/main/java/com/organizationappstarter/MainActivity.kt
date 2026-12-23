@@ -1,5 +1,6 @@
 package com.organizationappstarter
 
+import android.os.Bundle
 import com.facebook.react.ReactActivity
 import com.facebook.react.ReactActivityDelegate
 import com.facebook.react.defaults.DefaultNewArchitectureEntryPoint.fabricEnabled
@@ -12,6 +13,15 @@ class MainActivity : ReactActivity() {
    * rendering of the component.
    */
   override fun getMainComponentName(): String = "OrganizationAppStarter"
+
+  /**
+   * react-native-screens fragments must never be restored from saved state. Without
+   * this, reopening the app after Android killed the process (for example by
+   * tapping a push notification) crashes with "Screen fragments should never be restored".
+   */
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(null)
+  }
 
   /**
    * Returns the instance of the [ReactActivityDelegate]. We use [DefaultReactActivityDelegate]

@@ -14,7 +14,7 @@ import Video, {
 } from 'react-native-video';
 import * as AppAmbit from 'appambit';
 import { RichTextRenderer } from './RichTextRenderer';
-import { resolveImageUri } from '../../utils/image';
+import { resolveImageUri, safeImageUrl } from '../../utils/image';
 import { getColors } from '../../theme/colors';
 import { FontSize, FontWeight } from '../../theme/typography';
 import { Layout, Shadow, Spacing } from '../../theme/spacing';
@@ -53,10 +53,7 @@ function ButtonBlock({
 }) {
   const label = block.button_text || 'Tap';
   const url = block.button_url ?? '';
-  const bgColor =
-    block.button_color && block.button_color.startsWith('#')
-      ? block.button_color
-      : colors.accent;
+  const bgColor = parseHexColor(block.button_color) ?? colors.accent;
 
   const scale = useRef(new Animated.Value(1)).current;
   const pressIn = () =>
@@ -95,9 +92,19 @@ function ButtonBlock({
   );
 }
 
+/**
+ * Accepts #RGB, #RGBA, #RRGGBB and #RRGGBBAA (alpha last, CSS order, which is what
+ * React Native expects). Returns null for anything else so we fall back to the theme.
+ */
+function parseHexColor(value: string | null | undefined): string | null {
+  const v = value?.trim();
+  if (!v) { return null; }
+  return /^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(v) ? v : null;
+}
+
 function ImageBlock({ block }: { block: ContentDetailItem }) {
   // Prefer the fully-resolved URL from the CMS; fall back to resolveImageUri for local assets
-  const uri = block.banner_image_url || resolveImageUri(block.banner_image);
+  const uri = safeImageUrl(block.banner_image_url) || resolveImageUri(block.banner_image);
   if (!uri) { return null; }
   const imgH = Math.round(SCREEN_WIDTH * 0.6);
   return (

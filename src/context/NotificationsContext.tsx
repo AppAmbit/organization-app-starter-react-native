@@ -3,19 +3,23 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
 } from 'react';
-import { AppState, Platform } from 'react-native';
+import { Alert, AppState, Linking, Platform } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as PushNotifications from 'appambit-push-notifications';
 import * as AppAmbit from 'appambit';
 import {
   initDB,
+  reload,
   getAllNotifications,
   markAllRead,
   markRead,
   clearAll,
   saveNotification,
-  saveAppGroupNotification,
+  saveAppGroupNotifications,
+  subscribe,
   type StoredNotification,
 } from '../services/NotificationDB';
 import { getAndClearAppGroupNotifications } from '../services/AppGroupNotifications';
@@ -24,135 +28,137 @@ interface NotificationsContextValue {
   notifications: StoredNotification[];
   unreadCount: number;
   loading: boolean;
-  refresh: () => void;
+  refresh: () => Promise<void>;
   requestPermission: () => Promise<void>;
   markNotificationRead: (id: string) => void;
   markAllNotificationsRead: () => void;
   clearAllNotifications: () => void;
 }
 
+const DENIED_NOTICE_KEY = '@notifications_denied_notice_shown';
+
 const NotificationsContext = createContext<NotificationsContextValue>({
   notifications: [],
   unreadCount: 0,
   loading: true,
-  refresh: () => {},
+  refresh: async () => {},
   requestPermission: async () => {},
   markNotificationRead: () => {},
   markAllNotificationsRead: () => {},
   clearAllNotifications: () => {},
 });
 
+function logError(label: string) {
+  return (e: unknown) => console.warn(`[NotificationsContext] ${label}:`, e);
+}
+
 export function NotificationsProvider({
   children,
 }: {
   children: React.ReactNode;
 }) {
-  const [notifications, setNotifications] = useState<StoredNotification[]>([]);
-  const [unreadCount, setUnreadCount] = useState(0);
+  const [notifications, setNotifications] = useState<StoredNotification[]>(getAllNotifications());
   const [loading, setLoading] = useState(true);
+  const deniedNoticeShown = useRef(false);
 
-  const refresh = useCallback(() => {
-    const all = getAllNotifications();
-    console.debug('[NotificationsContext] refresh — items:', all.length);
-    setNotifications([...all]);
-    setUnreadCount(all.filter((n) => !n.isRead).length);
+  // Every change to the stored history (from this screen, the auth flow, the
+  // headless task or the NSE drain) lands here, so in-memory state never goes stale.
+  useEffect(() => subscribe((list) => setNotifications([...list])), []);
+
+  // Pulls in pushes the iOS NotificationServiceExtension stashed in the App Group
+  // while the app was killed/backgrounded, then re-reads storage (which also picks
+  // up anything the Android headless task wrote).
+  const refresh = useCallback(async () => {
+    if (Platform.OS === 'ios') {
+      const entries = await getAndClearAppGroupNotifications();
+      await saveAppGroupNotifications(entries);
+    }
+    await reload();
   }, []);
-
-  // Drains notifications the iOS NotificationServiceExtension stashed in
-  // shared App Group storage while the app was killed/backgrounded.
-  const drainAppGroupNotifications = useCallback(async () => {
-    if (Platform.OS !== 'ios') { return; }
-    const entries = await getAndClearAppGroupNotifications();
-    if (entries.length === 0) { return; }
-    console.debug('[NotificationsContext] draining app group notifications:', entries.length);
-    // Oldest first, so the newest ends up on top of the cache after each prepend.
-    [...entries].reverse().forEach(saveAppGroupNotification);
-    refresh();
-  }, [refresh]);
 
   const requestPermission = useCallback(async () => {
     const granted = await PushNotifications.requestNotificationPermissionWithResult();
     if (granted) {
       PushNotifications.setNotificationsEnabled(true);
+      // Granted (maybe from Settings): a later denial deserves a fresh notice.
+      AsyncStorage.removeItem(DENIED_NOTICE_KEY).catch(() => {});
+      return;
+    }
+    if (deniedNoticeShown.current) { return; }
+    deniedNoticeShown.current = true;
+    // Persisted so the notice appears once per denial, not on every launch.
+    const alreadyShown = await AsyncStorage.getItem(DENIED_NOTICE_KEY).catch(() => null);
+    if (!alreadyShown) {
+      AsyncStorage.setItem(DENIED_NOTICE_KEY, '1').catch(() => {});
+      Alert.alert(
+        'Notifications are off',
+        'You will not receive alerts for new content. You can turn notifications on in Settings.',
+        [
+          { text: 'Not now', style: 'cancel' },
+          { text: 'Open Settings', onPress: () => { Linking.openSettings().catch(() => {}); } },
+        ],
+      );
     }
   }, []);
 
   useEffect(() => {
-    initDB().then(async () => {
-      await drainAppGroupNotifications();
-      refresh();
-      setLoading(false);
-    });
-  }, [refresh, drainAppGroupNotifications]);
+    initDB()
+      .then(refresh)
+      .catch(logError('init'))
+      .finally(() => setLoading(false));
+  }, [refresh]);
 
-  // Register SDK listeners directly inside the context so refresh() is called immediately
-  // without going through the onChangeCallback indirection that could be null on timing edge cases
   useEffect(() => {
     const unsubForeground = PushNotifications.setForegroundListener((payload) => {
-      console.debug('[NotificationsContext] foreground notification received');
-      saveNotification(payload, 'foreground');
-      refresh();
+      saveNotification(payload, 'foreground').catch(logError('save foreground'));
     });
 
     const unsubOpened = PushNotifications.setOpenedListener((payload) => {
-      console.debug('[NotificationsContext] opened notification received');
       AppAmbit.trackEvent('Notification Opened', {
         title: payload.title ?? '',
         body: payload.body ?? '',
       });
-      saveNotification(payload, 'opened');
-      refresh();
+      // Upsert: marks the stored entry read, or inserts it already read if it never arrived.
+      saveNotification(payload, 'opened').catch(logError('save opened'));
     });
 
-    const unsubBackground = PushNotifications.Android.setBackgroundListener(
-      async (payload) => {
-        console.debug('[NotificationsContext] background notification received');
-        saveNotification(payload, 'background');
-        refresh();
-      },
-    );
+    const unsubBackground = PushNotifications.Android.setBackgroundListener(async (payload) => {
+      await saveNotification(payload, 'background');
+    });
 
     return () => {
       unsubForeground();
       unsubOpened();
       unsubBackground();
     };
-  }, [refresh]);
+  }, []);
 
-  // Re-sync when app returns to foreground (catches HeadlessJS/killed-app background
-  // notifications on Android, and NSE-captured notifications on iOS)
   useEffect(() => {
     const sub = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
-        drainAppGroupNotifications().then(refresh);
+        refresh().catch(logError('refresh on resume'));
       }
     });
     return () => sub.remove();
-  }, [refresh, drainAppGroupNotifications]);
+  }, [refresh]);
 
-  const markNotificationRead = useCallback(
-    (id: string) => {
-      markRead(id);
-      refresh();
-    },
-    [refresh],
-  );
+  const markNotificationRead = useCallback((id: string) => {
+    markRead(id).catch(logError('mark read'));
+  }, []);
 
   const markAllNotificationsRead = useCallback(() => {
-    markAllRead();
-    refresh();
-  }, [refresh]);
+    markAllRead().catch(logError('mark all read'));
+  }, []);
 
   const clearAllNotifications = useCallback(() => {
-    clearAll();
-    refresh();
-  }, [refresh]);
+    clearAll().catch(logError('clear all'));
+  }, []);
 
   return (
     <NotificationsContext.Provider
       value={{
         notifications,
-        unreadCount,
+        unreadCount: notifications.filter((n) => !n.isRead).length,
         loading,
         refresh,
         requestPermission,

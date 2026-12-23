@@ -42,9 +42,15 @@ export async function register(name: string, email: string, password: string): P
     'INSERT INTO "users" ("name", "email", "password_hash", "created_at") '
     + 'SELECT ?, ?, ?, ? WHERE NOT EXISTS '
     + '(SELECT 1 FROM "users" WHERE "email" = ?)',
-    [name.trim(), normalizedEmail, hashPassword(password, email), createdAt, normalizedEmail],
+    [name.trim(), normalizedEmail, hashPassword(password, normalizedEmail), createdAt, normalizedEmail],
   );
 
+  // db().execute() does not throw on database errors (only the query builder does):
+  // it reports them in `error`. Check it first, or any failure would look like
+  // "email already exists" because nothing was written.
+  if (result.error) {
+    throw new Error(`Registration failed: ${result.error}`);
+  }
   if (result.rowsWritten === 0) {
     throw new EmailAlreadyExistsError();
   }
@@ -65,7 +71,7 @@ export async function login(email: string, password: string): Promise<AuthUser> 
   const normalizedEmail = email.trim().toLowerCase();
 
   const user = await db().from('users').where('email', normalizedEmail).first();
-  if (!user || user.password_hash !== hashPassword(password, email)) {
+  if (!user || user.password_hash !== hashPassword(password, normalizedEmail)) {
     throw new InvalidCredentialsError();
   }
 
