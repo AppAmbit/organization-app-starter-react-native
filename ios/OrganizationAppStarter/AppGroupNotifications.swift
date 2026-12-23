@@ -23,9 +23,23 @@ class AppGroupNotifications: NSObject {
       return
     }
 
+    defaults.synchronize()
     let list = (defaults.array(forKey: storageKey) as? [[String: Any]]) ?? []
     if !list.isEmpty {
-      defaults.removeObject(forKey: storageKey)
+      // Re-read and drop only what was drained: the NSE runs in another process
+      // and may have appended an entry since the first read.
+      let drained = Set(list.compactMap { $0["entryId"] as? String })
+      defaults.synchronize()
+      let latest = (defaults.array(forKey: storageKey) as? [[String: Any]]) ?? []
+      let remaining = latest.filter { entry in
+        guard let id = entry["entryId"] as? String else { return false }
+        return !drained.contains(id)
+      }
+      if remaining.isEmpty {
+        defaults.removeObject(forKey: storageKey)
+      } else {
+        defaults.set(remaining, forKey: storageKey)
+      }
       defaults.synchronize()
     }
 

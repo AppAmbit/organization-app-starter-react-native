@@ -16,6 +16,9 @@ final class NotificationService: AppAmbitNotificationService {
         guard let defaults = UserDefaults(suiteName: appGroupID) else { return }
 
         var entry: [String: Any] = [
+            // Lets the app remove exactly the entries it drained, even if the NSE
+            // appends another one between the app's read and its write.
+            "entryId": UUID().uuidString,
             "receivedAt": ISO8601DateFormatter().string(from: Date()),
             "data": stringifyData(notification.data),
         ]
