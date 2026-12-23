@@ -8,12 +8,23 @@ import * as PushNotifications from 'appambit-push-notifications';
 import { NotificationsProvider } from './src/context/NotificationsContext';
 import { AuthProvider } from './src/context/AuthContext';
 
-const APP_KEY = Platform.OS === 'ios' ? APPAMBIT_APP_KEY_IOS : APPAMBIT_APP_KEY_ANDROID;
+function resolveAppKey(): string {
+  const name = Platform.OS === 'ios' ? 'APPAMBIT_APP_KEY_IOS' : 'APPAMBIT_APP_KEY_ANDROID';
+  const key = (Platform.OS === 'ios' ? APPAMBIT_APP_KEY_IOS : APPAMBIT_APP_KEY_ANDROID)?.trim();
+  if (!key || key.startsWith('your-') || key.includes('app-key-here')) {
+    throw new Error(
+      `[AppAmbit] Missing app key: set ${name} in .env (copy .env.example) with the key ` +
+      `of your ${Platform.OS} app from the AppAmbit dashboard, then restart Metro with --reset-cache.`,
+    );
+  }
+  return key;
+}
+
+// Start once, at module load, before anything renders or queries the SDK.
+AppAmbit.start(resolveAppKey());
+PushNotifications.start();
 
 function App(): React.JSX.Element {
-  AppAmbit.start(APP_KEY);
-  PushNotifications.start();
-
   return (
     <SafeAreaProvider>
       <AuthProvider>
