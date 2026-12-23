@@ -7,12 +7,13 @@ function resolveCardType(rawType: any): 'featured' | 'large' | 'small' {
   return 'large';
 }
 
-export function parseCollectionItem(raw: any): CollectionItemModel {
+export function parseCollectionItem(raw: any, index: number = 0): CollectionItemModel {
   const rawDetail = raw.content_detail ?? raw.content ?? null;
   const detailId = rawDetail?.id ?? resolveRelationId(rawDetail) ?? null;
 
   return {
-    id: raw.id ?? '',
+    // Stable fallback (never time/random based) so list keys survive reloads.
+    id: raw.id != null ? String(raw.id) : `item-${resolveString(raw.lookup_key) || resolveString(raw.title) || 'untitled'}-${index}`,
     lookup_key: resolveString(raw.lookup_key) || null,
     title: resolveString(raw.title) || null,
     subtitle: resolveString(raw.subtitle) || null,
