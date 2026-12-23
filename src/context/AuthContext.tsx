@@ -10,10 +10,8 @@ import {
 import {
   createSession,
   saveSessionLocally,
-  getLocalSession,
-  deleteSession,
-  deleteAllUserSessions,
-  clearLocalSession,
+  endSession,
+  invalidateLocalSession,
   restoreSession,
   validateCurrentSession,
 } from '../services/SessionService';
@@ -31,32 +29,73 @@ interface AuthContextValue {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+// Note: never call AppAmbit.clearToken() on logout. On Android it leaves the SDK
+// without a valid API token and every request fails with HTTP 403 until restart.
+// The SDK token identifies the device/app, not the signed-in user.
+
+function clearNotificationsSafely(): Promise<void> {
+  return clearNotifications().catch(e => console.warn('[Auth] clear notifications:', e));
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [loading, setLoading] = useState(true);
   const userRef = useRef<AuthUser | null>(null);
+  // Bumped on every login/logout. A validation that finishes after the session
+  // changed must not touch the newer session.
+  const sessionEpoch = useRef(0);
+
+  const applyUser = useCallback((next: AuthUser | null) => {
+    userRef.current = next;
+    setUser(next);
+  }, []);
+
+  // Called when a validation says the session identified by `token` is no longer valid.
+  const handleInvalidSession = useCallback(async (token: string, epoch: number) => {
+    if (epoch !== sessionEpoch.current) { return; }
+    const cleared = await invalidateLocalSession(token);
+    if (!cleared || epoch !== sessionEpoch.current) { return; }
+    sessionEpoch.current += 1;
+    await clearNotificationsSafely();
+    applyUser(null);
+  }, [applyUser]);
 
   useEffect(() => {
-    userRef.current = user;
-  }, [user]);
-
-  useEffect(() => {
+    const epoch = sessionEpoch.current;
     restoreSession()
       .then(result => {
-        if (result) {
-          setUser(result.user);
-          result.onInvalidated.then(valid => {
-            if (!valid) {
-              clearLocalSession();
-              clearNotifications();
-              setUser(null);
-            }
-          });
-        }
+        if (!result || epoch !== sessionEpoch.current) { return; }
+        applyUser(result.user);
+        result.onInvalidated
+          .then(valid => (valid ? undefined : handleInvalidSession(result.token, epoch)))
+          .catch(e => console.error('[Auth] validation failed:', e));
       })
       .catch(e => console.error('[Auth] restore failed:', e))
       .finally(() => setLoading(false));
-  }, []);
+  }, [applyUser, handleInvalidSession]);
+
+  const checkSessionOnResume = useCallback(async () => {
+    const epoch = sessionEpoch.current;
+    try {
+      const { valid, token } = await validateCurrentSession();
+      if (!valid && token) {
+        await handleInvalidSession(token, epoch);
+      } else if (!valid && epoch === sessionEpoch.current) {
+        // Nothing stored any more (cleared elsewhere): reflect it in the UI.
+        sessionEpoch.current += 1;
+        applyUser(null);
+      }
+    } catch (e) {
+      // Validation itself crashed: drop the stored session too, or it would come
+      // back on the next launch.
+      console.error('[Auth] checkSessionOnResume error:', e);
+      if (epoch !== sessionEpoch.current) { return; }
+      sessionEpoch.current += 1;
+      await endSession();
+      await clearNotificationsSafely();
+      applyUser(null);
+    }
+  }, [applyUser, handleInvalidSession]);
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (nextState) => {
@@ -65,76 +104,48 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     });
     return () => subscription.remove();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [checkSessionOnResume]);
 
-  const checkSessionOnResume = useCallback(async () => {
-    let shouldLogout = false;
-    try {
-      const isValid = await validateCurrentSession();
-      if (!isValid) {
-        shouldLogout = true;
-      }
-    } catch (e) {
-      console.error('[Auth] checkSessionOnResume error:', e);
-      shouldLogout = true;
-    }
-    if (shouldLogout) {
-      await clearLocalSession();
-      clearNotifications();
-      setUser(null);
-    }
-  }, []);
+  const startSession = useCallback(async (signedIn: AuthUser, event: string) => {
+    sessionEpoch.current += 1;
+    const session = await createSession(signedIn);
+    await saveSessionLocally(session);
+    AppAmbit.setUserId(signedIn.id.toString());
+    AppAmbit.setUserEmail(signedIn.email);
+    // No email or other personal data in analytics event properties.
+    AppAmbit.trackEvent(event, {});
+    applyUser(signedIn);
+  }, [applyUser]);
 
   const login = useCallback(async (email: string, password: string) => {
     const loggedInUser = await loginRequest(email, password);
-    const session = await createSession(loggedInUser);
-    await Promise.all([
-      saveSessionLocally(session),
-      Promise.resolve(AppAmbit.trackEvent('User Logged In', { email: loggedInUser.email })),
-      Promise.resolve(AppAmbit.setUserId(loggedInUser.id.toString())),
-      Promise.resolve(AppAmbit.setUserEmail(loggedInUser.email)),
-    ]);
-    setUser(loggedInUser);
-  }, []);
+    await startSession(loggedInUser, 'User Logged In');
+  }, [startSession]);
 
   const register = useCallback(async (name: string, email: string, password: string) => {
     const newUser = await registerRequest(name, email, password);
-    const session = await createSession(newUser);
-    await Promise.all([
-      saveSessionLocally(session),
-      Promise.resolve(AppAmbit.trackEvent('User Registered', { email: newUser.email })),
-      Promise.resolve(AppAmbit.setUserId(newUser.id.toString())),
-      Promise.resolve(AppAmbit.setUserEmail(newUser.email)),
-    ]);
-    setUser(newUser);
-  }, []);
+    await startSession(newUser, 'User Registered');
+  }, [startSession]);
 
   const logout = useCallback(async () => {
-    const local = await getLocalSession();
-    await Promise.all([
-      clearLocalSession(),
-      local ? deleteSession(local.token, local.userId).catch(e => console.error('[Auth] delete session:', e)) : Promise.resolve(),
-      Promise.resolve(clearNotifications()),
-      Promise.resolve().then(() => { try { AppAmbit.clearToken(); } catch { /* best-effort */ } }),
-      Promise.resolve(AppAmbit.trackEvent('User Logged Out', {})),
-    ]);
-    setUser(null);
-  }, []);
+    sessionEpoch.current += 1;
+    await endSession();
+    await clearNotificationsSafely();
+    AppAmbit.trackEvent('User Logged Out', {});
+    applyUser(null);
+  }, [applyUser]);
 
   const deleteAccount = useCallback(async () => {
     const currentUser = userRef.current;
     if (!currentUser) { return; }
-    await deleteAllUserSessions(currentUser.id);
+    // Throws on failure: the caller shows the error and the user stays signed in.
     await deleteUser(currentUser.id);
-    await Promise.all([
-      clearLocalSession(),
-      Promise.resolve(clearNotifications()),
-      Promise.resolve().then(() => { try { AppAmbit.clearToken(); } catch { /* best-effort */ } }),
-      Promise.resolve(AppAmbit.trackEvent('Account Deleted', { email: currentUser.email })),
-    ]);
-    setUser(null);
-  }, []);
+    sessionEpoch.current += 1;
+    await endSession();
+    await clearNotificationsSafely();
+    AppAmbit.trackEvent('Account Deleted', {});
+    applyUser(null);
+  }, [applyUser]);
 
   return (
     <AuthContext.Provider
